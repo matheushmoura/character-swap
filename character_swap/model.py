@@ -64,7 +64,18 @@ class CharacterSwap:
             vae=vae,
             torch_dtype=self.dtype,
         )
-        self.pipe.to(self.device)
+
+        # Do NOT call pipe.to(device) — the 14B model (~28GB) does not fit
+        # entirely in VRAM (12GB). Sequential CPU offload moves individual
+        # layers to GPU one at a time during the forward pass, keeping peak
+        # VRAM usage at the size of the largest single layer (~few GB).
+        if self.device == "cuda":
+            self.pipe.enable_sequential_cpu_offload()
+            self.pipe.vae.enable_slicing()
+            self.pipe.vae.enable_tiling()
+            print("Memory optimizations: sequential CPU offload + VAE slicing + tiling")
+        else:
+            self.pipe.to(self.device)
 
     # ------------------------------------------------------------------
     # Public API
@@ -115,26 +126,32 @@ class CharacterSwap:
                 "Clone it from https://github.com/Wan-Video/Wan2.2"
             )
 
-        preprocess_script = os.path.join(
+        preprocess_script = os.path.abspath(os.path.join(
             self.wan_repo_path,
             "wan", "modules", "animate", "preprocess", "preprocess_data.py",
-        )
+        ))
         if not os.path.exists(preprocess_script):
             raise FileNotFoundError(
                 f"Preprocessing script not found at: {preprocess_script}. "
                 "Ensure wan_repo_path points to the root of the cloned repo."
             )
 
-        os.makedirs(save_path, exist_ok=True)
+        # Resolve all paths to absolute so they stay valid when cwd changes
+        abs_ckpt = os.path.abspath(self.process_checkpoint)
+        abs_video = os.path.abspath(video_path)
+        abs_refer = os.path.abspath(reference_image_path)
+        abs_save = os.path.abspath(save_path)
+
+        os.makedirs(abs_save, exist_ok=True)
         w, h = resolution
 
         cmd = [
             sys.executable,
             preprocess_script,
-            "--ckpt_path", self.process_checkpoint,
-            "--video_path", video_path,
-            "--refer_path", reference_image_path,
-            "--save_path", save_path,
+            "--ckpt_path", abs_ckpt,
+            "--video_path", abs_video,
+            "--refer_path", abs_refer,
+            "--save_path", abs_save,
             "--resolution_area", str(w), str(h),
         ]
 
@@ -161,12 +178,12 @@ class CharacterSwap:
 
         # Collect output paths produced by the script
         outputs = {
-            "pose_video": os.path.join(save_path, "src_pose.mp4"),
-            "face_video": os.path.join(save_path, "src_face.mp4"),
+            "pose_video": os.path.join(abs_save, "src_pose.mp4"),
+            "face_video": os.path.join(abs_save, "src_face.mp4"),
         }
         if mode == "replace":
-            outputs["background_video"] = os.path.join(save_path, "src_bg.mp4")
-            outputs["mask_video"] = os.path.join(save_path, "src_mask.mp4")
+            outputs["background_video"] = os.path.join(abs_save, "src_bg.mp4")
+            outputs["mask_video"] = os.path.join(abs_save, "src_mask.mp4")
 
         missing = [k for k, v in outputs.items() if not os.path.exists(v)]
         if missing:

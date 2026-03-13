@@ -28,12 +28,12 @@ Usage:
     --wan-repo ./wan_repo \\
     --process-checkpoint ./weights/process_checkpoint
 
-  # Animate mode
+  # Process full long video in 10-second chunks
   python run.py \\
-    --video motion.mp4 \\
+    --video input.mp4 \\
     --reference character.jpg \\
-    --output animated.mp4 \\
-    --mode animate \\
+    --output result.mp4 \\
+    --chunk-seconds 10 \\
     --wan-repo ./wan_repo \\
     --process-checkpoint ./weights/process_checkpoint
 
@@ -50,6 +50,8 @@ Usage:
 import argparse
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from character_swap import CharacterSwap, VoiceChanger, VoiceChangerError
 
@@ -128,6 +130,18 @@ def parse_args() -> argparse.Namespace:
         metavar=("WIDTH", "HEIGHT"),
         default=[1280, 720],
         help="Output resolution as WIDTH HEIGHT",
+    )
+    preprocess_group.add_argument(
+        "--chunk-seconds",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Process the video in chunks of N seconds. "
+            "Use this for long videos that would otherwise exhaust RAM. "
+            "Chunks are preprocessed sequentially (before model loading), "
+            "then inference runs on each chunk and results are concatenated."
+        ),
     )
 
     # --- Generation ---
@@ -221,6 +235,81 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def run_preprocess(wan_repo, process_checkpoint, video_path, reference_path, save_dir, width, height, mode):
+    """Run the preprocessing subprocess and return the output file dict."""
+    preprocess_script = os.path.abspath(os.path.join(
+        wan_repo, "wan", "modules", "animate", "preprocess", "preprocess_data.py"
+    ))
+    abs_save = os.path.abspath(save_dir)
+    os.makedirs(abs_save, exist_ok=True)
+
+    cmd = [
+        sys.executable, preprocess_script,
+        "--ckpt_path", os.path.abspath(process_checkpoint),
+        "--video_path", os.path.abspath(video_path),
+        "--refer_path", os.path.abspath(reference_path),
+        "--save_path", abs_save,
+        "--resolution_area", str(width), str(height),
+    ]
+    if mode == "animate":
+        cmd.append("--retarget_flag")
+    elif mode == "replace":
+        cmd += ["--iterations", "3", "--k", "7", "--w_len", "1", "--h_len", "1", "--replace_flag"]
+
+    print(f"Running preprocessing ({mode} mode)...")
+    print("CMD:", " ".join(cmd))
+    subprocess.run(cmd, check=True, cwd=os.path.abspath(wan_repo))
+
+    result = {
+        "pose_video": os.path.join(abs_save, "src_pose.mp4"),
+        "face_video": os.path.join(abs_save, "src_face.mp4"),
+    }
+    if mode == "replace":
+        result["background_video"] = os.path.join(abs_save, "src_bg.mp4")
+        result["mask_video"] = os.path.join(abs_save, "src_mask.mp4")
+
+    missing = [k for k, v in result.items() if not os.path.exists(v)]
+    if missing:
+        raise RuntimeError(f"Preprocessing finished but expected files not found: {missing}")
+
+    return result
+
+
+def split_video(video_path, chunk_seconds, output_dir):
+    """Split video into fixed-duration chunks using ffmpeg. Returns sorted list of paths."""
+    os.makedirs(output_dir, exist_ok=True)
+    chunk_pattern = os.path.join(output_dir, "chunk_%04d.mp4")
+    subprocess.run([
+        "ffmpeg", "-y", "-i", os.path.abspath(video_path),
+        "-c", "copy",
+        "-f", "segment",
+        "-segment_time", str(chunk_seconds),
+        "-reset_timestamps", "1",
+        chunk_pattern,
+    ], check=True)
+    return sorted(
+        os.path.join(output_dir, f)
+        for f in os.listdir(output_dir)
+        if f.startswith("chunk_") and f.endswith(".mp4")
+    )
+
+
+def concat_videos(video_paths, output_path):
+    """Concatenate video files using ffmpeg concat demuxer."""
+    list_fd, list_path = tempfile.mkstemp(suffix=".txt")
+    try:
+        with os.fdopen(list_fd, "w") as f:
+            for p in video_paths:
+                f.write(f"file '{os.path.abspath(p)}'\n")
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+            "-i", list_path, "-c", "copy", output_path,
+        ], check=True)
+    finally:
+        if os.path.exists(list_path):
+            os.unlink(list_path)
+
+
 def main() -> None:
     args = parse_args()
 
@@ -241,54 +330,154 @@ def main() -> None:
             )
             raise SystemExit(1)
 
-    # Build preprocessed dict if skipping
-    preprocessed = None
-    if args.skip_preprocess:
-        preprocess_dir = args.preprocess_dir
-        if not preprocess_dir:
-            print("ERROR: --preprocess-dir must be set when using --skip-preprocess.")
-            raise SystemExit(1)
-
-        preprocessed = {
-            "pose_video": os.path.join(preprocess_dir, "src_pose.mp4"),
-            "face_video": os.path.join(preprocess_dir, "src_face.mp4"),
-        }
-        if args.mode == "replace":
-            preprocessed["background_video"] = os.path.join(preprocess_dir, "src_bg.mp4")
-            preprocessed["mask_video"] = os.path.join(preprocess_dir, "src_mask.mp4")
-
-        missing = [k for k, v in preprocessed.items() if not os.path.exists(v)]
-        if missing:
-            print(f"ERROR: Missing preprocessed files in {preprocess_dir}: {missing}")
-            raise SystemExit(1)
-
-    # Initialize model
-    swapper = CharacterSwap(
-        model_id=args.model,
-        process_checkpoint=args.process_checkpoint,
-        wan_repo_path=args.wan_repo,
-        device=args.device,
-    )
-
     width, height = args.resolution
+    output_dir = os.path.dirname(os.path.abspath(args.output)) or "."
+    base_preprocess_dir = args.preprocess_dir or os.path.join(output_dir, "preprocess_results")
 
-    output = swapper.swap(
-        video_path=args.video,
-        reference_image_path=args.reference,
-        output_path=args.output,
-        mode=args.mode,
-        prompt=args.prompt,
-        num_inference_steps=args.steps,
-        guidance_scale=args.guidance_scale,
-        height=height,
-        width=width,
-        segment_frame_length=args.segment_frame_length,
-        seed=args.seed,
-        preprocess_save_path=args.preprocess_dir,
-        preprocessed=preprocessed,
-    )
+    # ------------------------------------------------------------------ #
+    #  CHUNKED MODE                                                        #
+    # ------------------------------------------------------------------ #
+    if args.chunk_seconds and not args.skip_preprocess:
+        chunks_dir = os.path.join(output_dir, "_chunks")
+        preprocess_base = os.path.join(output_dir, "_preprocess_chunks")
+        inference_outputs_dir = os.path.join(output_dir, "_inference_chunks")
+        os.makedirs(inference_outputs_dir, exist_ok=True)
 
-    # --- Voice changer (optional, non-destructive) ---
+        # 1. Split video
+        print(f"\nSplitting video into {args.chunk_seconds}s chunks...")
+        chunk_files = split_video(args.video, args.chunk_seconds, chunks_dir)
+        print(f"  {len(chunk_files)} chunks created.")
+
+        # 2. Preprocess ALL chunks BEFORE loading the model (saves RAM)
+        preprocessed_chunks = []
+        for i, chunk_path in enumerate(chunk_files):
+            chunk_preprocess_dir = os.path.join(preprocess_base, f"chunk_{i:04d}")
+            expected = {
+                "pose_video": os.path.join(chunk_preprocess_dir, "src_pose.mp4"),
+                "face_video": os.path.join(chunk_preprocess_dir, "src_face.mp4"),
+            }
+            if args.mode == "replace":
+                expected["background_video"] = os.path.join(chunk_preprocess_dir, "src_bg.mp4")
+                expected["mask_video"] = os.path.join(chunk_preprocess_dir, "src_mask.mp4")
+
+            if all(os.path.exists(v) for v in expected.values()):
+                print(f"\nChunk {i+1}/{len(chunk_files)}: reusing existing preprocessed results.")
+                preprocessed_chunks.append(expected)
+            else:
+                print(f"\nChunk {i+1}/{len(chunk_files)}: preprocessing {os.path.basename(chunk_path)}...")
+                result = run_preprocess(
+                    args.wan_repo, args.process_checkpoint,
+                    chunk_path, args.reference,
+                    chunk_preprocess_dir, width, height, args.mode,
+                )
+                preprocessed_chunks.append(result)
+
+        # 3. Load model ONCE after all preprocessing is done
+        print("\nAll chunks preprocessed. Loading model...")
+        swapper = CharacterSwap(
+            model_id=args.model,
+            process_checkpoint=args.process_checkpoint,
+            wan_repo_path=args.wan_repo,
+            device=args.device,
+        )
+
+        # 4. Run inference on each chunk
+        chunk_outputs = []
+        for i, (chunk_path, preprocessed) in enumerate(zip(chunk_files, preprocessed_chunks)):
+            chunk_output = os.path.join(inference_outputs_dir, f"chunk_{i:04d}.mp4")
+            if os.path.exists(chunk_output):
+                print(f"\nChunk {i+1}/{len(chunk_files)}: reusing existing inference output.")
+            else:
+                print(f"\nChunk {i+1}/{len(chunk_files)}: running inference...")
+                swapper.swap(
+                    video_path=chunk_path,
+                    reference_image_path=args.reference,
+                    output_path=chunk_output,
+                    mode=args.mode,
+                    prompt=args.prompt,
+                    num_inference_steps=args.steps,
+                    guidance_scale=args.guidance_scale,
+                    height=height,
+                    width=width,
+                    segment_frame_length=args.segment_frame_length,
+                    seed=args.seed,
+                    preprocessed=preprocessed,
+                )
+            chunk_outputs.append(chunk_output)
+
+        # 5. Concatenate all chunk outputs
+        print(f"\nConcatenating {len(chunk_outputs)} chunks into {args.output}...")
+        concat_videos(chunk_outputs, args.output)
+        output = args.output
+
+    # ------------------------------------------------------------------ #
+    #  SINGLE-VIDEO MODE                                                   #
+    # ------------------------------------------------------------------ #
+    else:
+        preprocessed = None
+
+        if args.skip_preprocess:
+            preprocess_dir = args.preprocess_dir
+            if not preprocess_dir:
+                print("ERROR: --preprocess-dir must be set when using --skip-preprocess.")
+                raise SystemExit(1)
+            preprocessed = {
+                "pose_video": os.path.join(preprocess_dir, "src_pose.mp4"),
+                "face_video": os.path.join(preprocess_dir, "src_face.mp4"),
+            }
+            if args.mode == "replace":
+                preprocessed["background_video"] = os.path.join(preprocess_dir, "src_bg.mp4")
+                preprocessed["mask_video"] = os.path.join(preprocess_dir, "src_mask.mp4")
+            missing = [k for k, v in preprocessed.items() if not os.path.exists(v)]
+            if missing:
+                print(f"ERROR: Missing preprocessed files in {preprocess_dir}: {missing}")
+                raise SystemExit(1)
+        else:
+            expected = {
+                "pose_video": os.path.join(base_preprocess_dir, "src_pose.mp4"),
+                "face_video": os.path.join(base_preprocess_dir, "src_face.mp4"),
+            }
+            if args.mode == "replace":
+                expected["background_video"] = os.path.join(base_preprocess_dir, "src_bg.mp4")
+                expected["mask_video"] = os.path.join(base_preprocess_dir, "src_mask.mp4")
+
+            if all(os.path.exists(v) for v in expected.values()):
+                print("Reusing existing preprocessed results.")
+                preprocessed = expected
+            else:
+                preprocessed = run_preprocess(
+                    args.wan_repo, args.process_checkpoint,
+                    args.video, args.reference,
+                    base_preprocess_dir, width, height, args.mode,
+                )
+
+        # Load model after preprocessing
+        swapper = CharacterSwap(
+            model_id=args.model,
+            process_checkpoint=args.process_checkpoint,
+            wan_repo_path=args.wan_repo,
+            device=args.device,
+        )
+
+        output = swapper.swap(
+            video_path=args.video,
+            reference_image_path=args.reference,
+            output_path=args.output,
+            mode=args.mode,
+            prompt=args.prompt,
+            num_inference_steps=args.steps,
+            guidance_scale=args.guidance_scale,
+            height=height,
+            width=width,
+            segment_frame_length=args.segment_frame_length,
+            seed=args.seed,
+            preprocess_save_path=args.preprocess_dir,
+            preprocessed=preprocessed,
+        )
+
+    # ------------------------------------------------------------------ #
+    #  VOICE CHANGER (optional, non-destructive)                          #
+    # ------------------------------------------------------------------ #
     if args.voice_id:
         print("\nStarting voice conversion (ElevenLabs S2S)...")
 
@@ -301,9 +490,6 @@ def main() -> None:
             style=args.voice_style,
         )
 
-        # Write to a temp file first; replace output only on success.
-        # Audio is extracted from the original input video because the
-        # generated video has no audio track.
         output_dir = os.path.dirname(os.path.abspath(output))
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp4", dir=output_dir)
         os.close(tmp_fd)

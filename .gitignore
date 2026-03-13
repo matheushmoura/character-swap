@@ -1,0 +1,7 @@
+command.md
+input/*
+output/*
+character_swap/__pycache__/*
+weights/*
+character_swap/.DS_Store
+character_swap/__pycache__/model.cpython-314.pyc

@@ -13,15 +13,42 @@ Character swap em vídeo usando o modelo **Wan 2.2 Animate** (`Wan-AI/Wan2.2-Ani
 
 ## Setup
 
-### 1. Clonar o repo oficial do Wan2.2
+> **Ubuntu/Debian (Python 3.12+):** o pip bloqueia instalações globais por padrão (PEP 668).
+> Todo o setup deve ser feito dentro de um **virtualenv**.
+
+### 1. Criar e ativar o virtualenv
 ```bash
-git clone https://github.com/Wan-Video/Wan2.2 ./wan_repo
-cd wan_repo
-pip install -r requirements.txt
-cd ..
+python3 -m venv .venv
+source .venv/bin/activate
 ```
 
-### 2. Baixar os pesos do modelo
+> A partir daqui, todos os comandos `pip` e `python` usam o ambiente isolado.
+> Para desativar depois: `deactivate`.
+
+### 2. Clonar o repo oficial do Wan2.2
+```bash
+git clone https://github.com/Wan-Video/Wan2.2 ./wan_repo
+```
+
+### 3. Instalar torch primeiro
+`flash_attn` (dependência do wan_repo) precisa do torch instalado **antes** de compilar.
+Instale torch separadamente como primeiro passo:
+
+```bash
+pip install torch torchvision torchaudio
+```
+
+### 4. Instalar as dependências do wan_repo (sem flash_attn)
+`flash_attn` não tem wheel pré-compilado para Python 3.12+ e falha ao compilar do zero na maioria dos ambientes. Instale o restante ignorando-o — o Wan2.2 detecta sua ausência e desativa a otimização automaticamente:
+
+```bash
+grep -v 'flash.attn' wan_repo/requirements.txt | pip install -r /dev/stdin
+```
+
+> Se quiser tentar instalar `flash_attn` mesmo assim (requer CUDA toolkit e g++):
+> `pip install flash_attn --no-build-isolation`
+
+### 5. Baixar os pesos do modelo
 ```bash
 pip install huggingface_hub
 huggingface-cli download Wan-AI/Wan2.2-Animate-14B --local-dir ./weights
@@ -29,14 +56,14 @@ huggingface-cli download Wan-AI/Wan2.2-Animate-14B --local-dir ./weights
 
 > O modelo tem ~28GB. O `process_checkpoint` ficará em `./weights/process_checkpoint`.
 
-### 3. Instalar as dependências do projeto
+### 6. Instalar as dependências do projeto
 ```bash
 pip install -r requirements.txt
 ```
 
-### 4. (Opcional) Instalar ffmpeg — necessário para o voice changer
+### 5. (Opcional) Instalar ffmpeg — necessário para o voice changer
 ```bash
-# Ubuntu/Debian
+# Ubuntu/Debian (instalação global, fora do venv)
 sudo apt install ffmpeg
 
 # macOS
